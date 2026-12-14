@@ -26,6 +26,7 @@ _REPEAT_WARN = 2    # lặp liên tiếp ≥ 2 → cảnh báo + nâng bậc mod
 _REPEAT_FORCE = 3   # lặp liên tiếp ≥ 3 → ép khám phá phần tử khác
 _CYCLE_WARN = 3     # cùng 1 chữ ký xuất hiện ≥ 3 lần trong phòng → coi như đang quẩn
 _CYCLE_FORCE = 4    # ≥ 4 lần → ép khám phá phần tử khác
+_GIVE_UP = 6        # ≥ 6 lần + đã thử HẾT phần tử an toàn → phòng bế tắc thật, dừng sớm để không đốt chi phí
 
 # Phần tử KHÔNG được tự ý bấm khi ép thoát vòng lặp (nhạy cảm / cửa đang khoá / ô OTP).
 _RE_DANGER = re.compile(r"thanh toán|đặt cọc|gửi|xác nhận|pay|otp|một lần|one-time", re.IGNORECASE)
@@ -154,7 +155,9 @@ def run_agent_step(
     stuck = rep >= _REPEAT_WARN or cycle_n >= _CYCLE_WARN
     force = rep >= _REPEAT_FORCE or cycle_n >= _CYCLE_FORCE
 
-    # Nâng bậc model ở BƯỚC SAU chỉ khi đang thực sự kẹt (tránh đốt chi phí khi trơn tru).
+    # Mặc định: nâng bậc model ở BƯỚC SAU chỉ khi đang thực sự kẹt (tránh đốt chi phí khi trơn tru).
+    # Giá trị này sẽ được tinh chỉnh ở cuối hàm: khi phòng đã BẾ TẮC THẬT (hết phần tử an toàn để thử)
+    # thì KHÔNG nâng model đắt nữa — vô ích và chỉ tốn tiền.
     ctx["weak_requested_upgrade"] = stuck
 
     prompt = user_text
@@ -210,12 +213,25 @@ def run_agent_step(
     action: dict[str, Any] | None = dict(parsed) if _valid_action(parsed) else None
 
     # Phương án cuối: nếu đang kẹt nặng và model vẫn đòi lặp (hoặc không ra hành động hợp lệ),
-    # ép khám phá một phần tử an toàn chưa thử để tạo trạng thái mới.
+    # ép khám phá một phần tử an toàn chưa thử để tạo trạng thái mới; nếu ĐÃ thử hết mà vẫn quẩn
+    # nhiều lần thì DỪNG SỚM (`done`) để không đốt thêm chi phí — điểm phòng không đổi vì vẫn trượt.
     repeats_stuck_sig = action is not None and counts.get(_sig(action), 0) >= _CYCLE_FORCE
+    exhausted = False
     if force and (action is None or (last_sig and _sig(action) == last_sig) or repeats_stuck_sig):
         forced = _explore_candidate(snapshot, tried)
         if forced is not None:
             action = forced
+        else:
+            exhausted = True  # không còn phần tử an toàn CHƯA thử để phá vòng lặp
+            if cycle_n >= _GIVE_UP:
+                action = {
+                    "type": "done",
+                    "reason": "phòng bế tắc: đã thử hết phần tử an toàn mà trạng thái không đổi — dừng để không tốn thêm chi phí",
+                }
+
+    # Khi đã bế tắc thật (hết phần tử để thử) thì KHÔNG nâng model đắt ở bước sau: vô ích, chỉ tốn tiền.
+    if exhausted:
+        ctx["weak_requested_upgrade"] = False
 
     if action is not None:
         sig = _sig(action)
