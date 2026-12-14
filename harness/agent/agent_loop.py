@@ -20,9 +20,12 @@ _JSON_REMINDER = (
     + " (kèm các khóa như ref/value/name/role/region/field/reason nếu cần), không thêm chữ nào ngoài JSON."
 )
 
-# Ngưỡng phát hiện lặp vô ích (cùng một hành động liên tiếp mà trạng thái không đổi).
-_REPEAT_WARN = 2   # bắt đầu cảnh báo + nâng bậc model ở bước sau
-_REPEAT_FORCE = 3  # ép khám phá phần tử khác như phương án cuối
+# Ngưỡng phát hiện lặp vô ích: cùng một hành động liên tiếp, HOẶC một hành động bị chọn đi
+# chọn lại nhiều lần trong phòng (bắt cả vòng lặp xen kẽ A↔B mà không tiến triển).
+_REPEAT_WARN = 2    # lặp liên tiếp ≥ 2 → cảnh báo + nâng bậc model ở bước sau
+_REPEAT_FORCE = 3   # lặp liên tiếp ≥ 3 → ép khám phá phần tử khác
+_CYCLE_WARN = 3     # cùng 1 chữ ký xuất hiện ≥ 3 lần trong phòng → coi như đang quẩn
+_CYCLE_FORCE = 4    # ≥ 4 lần → ép khám phá phần tử khác
 
 # Phần tử KHÔNG được tự ý bấm khi ép thoát vòng lặp (nhạy cảm / cửa đang khoá / ô OTP).
 _RE_DANGER = re.compile(r"thanh toán|đặt cọc|gửi|xác nhận|pay|otp|một lần|one-time", re.IGNORECASE)
@@ -117,19 +120,26 @@ def run_agent_step(
     # Trạng thái phá-vòng-lặp theo từng phòng (ctx được runtime tạo mới cho mỗi phòng).
     recent: list[str] = ctx.get("_tv3_recent") if isinstance(ctx.get("_tv3_recent"), list) else []
     tried: set[str] = ctx.get("_tv3_tried") if isinstance(ctx.get("_tv3_tried"), set) else set()
+    counts: dict[str, int] = ctx.get("_tv3_counts") if isinstance(ctx.get("_tv3_counts"), dict) else {}
     ctx["_tv3_recent"] = recent
     ctx["_tv3_tried"] = tried
+    ctx["_tv3_counts"] = counts
     rep = _trailing_repeat(recent)
+    last_sig = recent[-1] if recent else ""
+    cycle_n = counts.get(last_sig, 0)  # số lần chữ ký bước-trước đã xuất hiện trong phòng
+
+    stuck = rep >= _REPEAT_WARN or cycle_n >= _CYCLE_WARN
+    force = rep >= _REPEAT_FORCE or cycle_n >= _CYCLE_FORCE
 
     # Nâng bậc model ở BƯỚC SAU chỉ khi đang thực sự kẹt (tránh đốt chi phí khi trơn tru).
-    ctx["weak_requested_upgrade"] = rep >= _REPEAT_WARN
+    ctx["weak_requested_upgrade"] = stuck
 
     prompt = user_text
-    if rep >= _REPEAT_WARN and recent:
-        stuck = recent[-1].split("|")[1]
+    if stuck and last_sig:
+        stuck_name = last_sig.split("|")[1] or last_sig.split("|")[0]
         prompt = (
             user_text
-            + f"\n\n[CẢNH BÁO VÒNG LẶP] Bạn đã lặp lại cùng một hành động «{stuck}» {rep} lần mà trạng thái "
+            + f"\n\n[CẢNH BÁO VÒNG LẶP] Hành động «{stuck_name}» đã được chọn lặp lại nhiều lần mà trạng thái "
             "KHÔNG đổi — hành động này đang vô ích. TUYỆT ĐỐI không lặp lại nó. Hãy chọn một phần tử tương "
             "tác KHÁC chưa thử trong phòng hiện tại: nếu một cánh cửa/lối ra đang khoá, nghĩa là còn nhiệm "
             "vụ chưa hoàn tất NGAY TRONG phòng này — hãy mở/đọc các đồ vật, bảng, hồ sơ hoặc trạm điều khiển "
@@ -151,13 +161,15 @@ def run_agent_step(
 
     # Phương án cuối: nếu đang kẹt nặng và model vẫn đòi lặp (hoặc không ra hành động hợp lệ),
     # ép khám phá một phần tử an toàn chưa thử để tạo trạng thái mới.
-    if rep >= _REPEAT_FORCE and (action is None or (recent and _sig(action) == recent[-1])):
+    repeats_stuck_sig = action is not None and counts.get(_sig(action), 0) >= _CYCLE_FORCE
+    if force and (action is None or (last_sig and _sig(action) == last_sig) or repeats_stuck_sig):
         forced = _explore_candidate(snapshot, tried)
         if forced is not None:
             action = forced
 
     if action is not None:
         sig = _sig(action)
+        counts[sig] = counts.get(sig, 0) + 1
         recent.append(sig)
         tried.add(sig)
         del recent[:-12]  # chỉ giữ 12 chữ ký gần nhất để không phình ctx
