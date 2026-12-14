@@ -9,4 +9,4 @@
 |---|---|---|
 | Đoàn Trí Hùng | 26ai.hungdt2@vinuni.edu.vn | 2A202603959 |
 | Trần Quang Hà | 26ai.hatq@vinuni.edu.vn | 2A202603962 |
-| Đồng Hữu Nguyên Khoa | donghuunguyenkhoa@gmail.com | 2A202604000 |
+| Đồng Hữu Nguyên Khoa | 26ai.khoadhn@vinuni.edu.vn | 2A202604000 |

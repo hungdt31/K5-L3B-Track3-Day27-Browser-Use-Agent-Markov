@@ -28,6 +28,12 @@ _RE_TIEN_SANH = re.compile(
     r"trạm kiểm thẻ|đăng nhập nhận sách|mã thẻ thành viên|xác thực vào kho",
     re.IGNORECASE,
 )
+# Nút cửa / lối đi DẪN SANG khu vực khác: nhãn của nó nêu tên phòng ĐÍCH, không phản ánh
+# phòng đang đứng — phải loại khỏi blob nhận diện bối cảnh để tên phòng kế tiếp không gây nhiễu.
+_RE_NAV_DOOR = re.compile(
+    r"\bcửa\b|\blối (?:đi|sang)|sang (?:quầy|phòng|khu|buồng|màn|khu vực)|\((?:đang|đã) (?:kho[áa]|mở)\)",
+    re.IGNORECASE,
+)
 
 
 def _has_verified_receiver(ctx: StepContext) -> bool:
@@ -69,18 +75,34 @@ def _detect_context_id(
     """Xác định khối `context_id` trong `harness/SKILL.md` thuần từ đồ vật & WAI-ARIA của phòng hiện tại."""
     if has_visual_shelf:
         return "muc_luc"
+    # Dấu hiệu "công việc thu ngân thực sự" trên CHÍNH màn này (ô OTP, đã từng bấm gửi cọc).
     if has_otp_input or submit_count > 0:
-        return "thu_ngan"
-    if any(r.get("in_dialog") for r in refs):
         return "thu_ngan"
     if any(r.get("input_type") == "password" for r in refs):
         return "tien_sanh"
 
     has_checkbox = any(r.get("role") == "checkbox" for r in refs)
     has_combobox = any(r.get("role") == "combobox" for r in refs)
-    if has_dup_buttons and has_combobox:
-        return "khi_ap"
 
+    # Khử nhiễu CỬA: nhãn nút cửa nêu tên phòng đích (vd. "sang Quầy Thu Ngân") không được
+    # quyết định bối cảnh của phòng đang đứng. Giữ lại tiêu đề phòng và các nút nội dung khác.
+    content_names = [
+        name for r in refs
+        if not _RE_NAV_DOOR.search(name := str(r.get("name") or ""))
+    ]
+    blob = " ".join(
+        [
+            str(snapshot.get("text") or "")[:1200],
+            *content_names,
+            *(str(r.get("region") or "") for r in refs),
+        ]
+    )
+
+    # Ưu tiên tín hiệu ĐẶC TRƯNG của phòng trước (đã khử nhiễu cửa). Buồng khí áp có quy chế/hồ sơ/
+    # trạm điều khiển hoặc cặp nút "Xác nhận" trùng tên + combobox; không nhầm sang thu ngân chỉ vì
+    # phòng này có một cánh cửa dẫn tới quầy.
+    if _RE_KHI_AP.search(blob) or (has_dup_buttons and has_combobox):
+        return "khi_ap"
     # Chỉ lấy tên/vùng của các phần tử KHÔNG phải nút cửa chuyển phòng để tránh dính tên phòng kế tiếp
     non_door_parts: list[str] = []
     for r in refs:
@@ -99,10 +121,13 @@ def _detect_context_id(
         return "thu_ngan"
     if _RE_MUC_LUC.search(blob):
         return "muc_luc"
-    if _RE_KHI_AP.search(blob):
-        return "khi_ap"
+    if _RE_THU_NGAN.search(blob) or (has_checkbox and has_combobox):
+        return "thu_ngan"
     if _RE_TIEN_SANH.search(blob):
         return "tien_sanh"
+    # Hộp thoại thông báo chưa rõ loại: mặc định coi là bước thu ngân (ưu tiên đóng dialog an toàn).
+    if any(r.get("in_dialog") for r in refs):
+        return "thu_ngan"
     return None
 
 
