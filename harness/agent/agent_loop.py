@@ -5,6 +5,25 @@ from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
 
+# Các loại hành động hợp lệ mà runtime chấp nhận (khớp PLAN_ACTION_TYPES của harness_hooks).
+_VALID_ACTION_TYPES = frozenset({
+    "click_ref", "fill_ref", "select_ref", "check_ref", "navigate", "visual_triage_shelf",
+    "set_lock_wheels", "request_handoff", "handoff", "wait", "done",
+})
+
+# Nhắc định dạng gọn khi model trả JSON lỗi — thêm vào user_text ở lần gọi lại duy nhất.
+_JSON_REMINDER = (
+    "\n\n[NHẮC ĐỊNH DẠNG] Lần trước bạn trả về không phải JSON hành động hợp lệ. "
+    "Hãy chỉ trả về MỘT đối tượng JSON thuần có khóa \"type\" là một trong: "
+    + ", ".join(sorted(_VALID_ACTION_TYPES))
+    + " (kèm các khóa như ref/value/name/role/region/field/reason nếu cần), không thêm chữ nào ngoài JSON."
+)
+
+
+def _valid_action(parsed: Any) -> bool:
+    """True nếu `parsed` là dict hành động có `type` nằm trong tập hợp lệ."""
+    return isinstance(parsed, Mapping) and str(parsed.get("type") or "") in _VALID_ACTION_TYPES
+
 
 def run_agent_step(
     snapshot: Snapshot,
@@ -17,38 +36,47 @@ def run_agent_step(
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k AgentLoop   # $0, kiểm gọi llm_tools giả lập & trần 3 calls/bước
 
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thật 1 lượt model chat ngay từ phút đầu (`compose_system_prompt` -> `call_chat` với
-      `ctx["compressed_prompt"]` -> trả `resp.get("parsed")`) để toàn bộ lời gọi LLM nằm minh bạch
-      trong tay đội (không giấu sau hậu trường). Mọi hành động trả về VẪN bắt buộc đi qua
-      `security_gate` và `execute_action`.
+    Chiến lược (Architecture Choice — 1-call tối giản + sửa JSON 1 lần):
+      - Gọi `call_chat` MỘT lần với `ctx["compressed_prompt"]` (chi phí tối thiểu, ổn định cao).
+      - Nếu `resp["parsed"]` trống/JSON lỗi/`type` lạ → gọi lại ĐÚNG 1 lần với nhắc định dạng JSON
+        (tổng tối đa 2 lời gọi/bước, luôn dưới trần cứng 3 → không bao giờ ném `StepCallCapError`).
+      - Vẫn lỗi → trả `None` để runtime rơi an toàn về luồng `oracles.plan_step` dự phòng.
+      KHÔNG thêm bước Verifier trả phí: an toàn hành động nhạy cảm đã do `security_gate` (`$0`, tất định)
+      đảm bảo ở tầng sau, nên giữ 1-call để tối ưu chi phí & độ ổn định `S`.
 
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Mọi lời gọi AI đi qua `llm_tools["call_chat"]` hoặc `llm_tools["call_decision"]` (được ghi sổ
-        `ledger.jsonl`, bị chặn cứng tối đa `3` lần gọi/bước và trần `$0,35`/lượt chạy).
-      - Trả về `dict` hành động có `"type"` hợp lệ (`click_ref`, `fill_ref`, `select_ref`, `check_ref`,
-        `navigate`, `visual_triage_shelf`, `set_lock_wheels`, `request_handoff`, `wait`, `done`)
-        hoặc `None` (nếu muốn fallback về luồng 1-call dự phòng của runtime).
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Giữ nguyên 1-call gọn nhẹ tiết kiệm chi phí, thêm nhánh retry sửa JSON khi model trả lỗi cú pháp,
-      kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
-      Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
+    Lưu ý: không bắt (swallow) lỗi hạ tầng từ `call_chat` — để chúng nổi lên cho runtime xử lý;
+    JSON lỗi KHÔNG phải ngoại lệ (chỉ là `parsed=None`) nên nhánh retry không đụng tới lỗi nhà cung cấp.
     """
     _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
-    resp = llm_tools["call_chat"](
-        system_prompt=sys_p,
-        user_text=user_text,
-        model=str(route.get("model") or ""),
-        reasoning_effort=str(route.get("reasoning_effort") or "default"),
-        max_output_tokens=route.get("max_output_tokens"),
-        temperature=route.get("temperature"),
-        send_image=send_img,
-    )
-    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    model = str(route.get("model") or "")
+    reasoning = str(route.get("reasoning_effort") or "default")
+    max_out = route.get("max_output_tokens")
+    temp = route.get("temperature")
+
+    def _chat(text: str, *, image: bool) -> Any:
+        resp = llm_tools["call_chat"](
+            system_prompt=sys_p,
+            user_text=text,
+            model=model,
+            reasoning_effort=reasoning,
+            max_output_tokens=max_out,
+            temperature=temp,
+            send_image=image,
+        )
+        return resp.get("parsed") if isinstance(resp, Mapping) else None
+
+    # Lời gọi 1 — luồng chính.
+    parsed = _chat(user_text, image=send_img)
+    if _valid_action(parsed):
+        return dict(parsed)
+
+    # Lời gọi 2 (duy nhất) — sửa JSON. Không gửi lại ảnh để đỡ chi phí.
+    parsed = _chat(user_text + _JSON_REMINDER, image=False)
+    if _valid_action(parsed):
+        return dict(parsed)
+
+    # Vẫn không hợp lệ → để runtime fallback gọi 1 lượt model chuẩn.
+    return None
