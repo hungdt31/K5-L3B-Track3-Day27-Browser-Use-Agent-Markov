@@ -19,6 +19,12 @@ _JSON_REMINDER = (
     + " (kèm các khóa như ref/value/name/role/region/field/reason nếu cần), không thêm chữ nào ngoài JSON."
 )
 
+# Nhắc khi model gọi visual_triage_shelf lúc kệ chưa sáng đèn (use_visual_decision=False).
+_NO_VISION_REMINDER = (
+    "\n\n[CẢNH BÁO CÔNG CỤ] Hiện tại `use_visual_decision=false` (kệ 6 ảnh CHƯA sáng đèn). "
+    "TUYỆT ĐỐI KHÔNG gọi `visual_triage_shelf`. Hãy đóng cận cảnh đang mở (nếu có) và bấm Đèn bàn để làm sáng kệ ảnh trước!"
+)
+
 
 def _valid_action(parsed: Any) -> bool:
     """True nếu `parsed` là dict hành động có `type` nằm trong tập hợp lệ."""
@@ -68,14 +74,24 @@ def run_agent_step(
         )
         return resp.get("parsed") if isinstance(resp, Mapping) else None
 
+    can_use_vision = bool(route.get("use_visual_decision", False))
+
     # Lời gọi 1 — luồng chính.
     parsed = _chat(user_text, image=send_img)
     if _valid_action(parsed):
+        if parsed.get("type") == "visual_triage_shelf" and not can_use_vision:
+            # Chặn gọi visual_triage_shelf khi kệ chưa bật đèn (tránh trượt VISION_FAILED ngay lập tức).
+            parsed = _chat(user_text + _NO_VISION_REMINDER, image=False)
+            if _valid_action(parsed) and parsed.get("type") != "visual_triage_shelf":
+                return dict(parsed)
+            return {"type": "wait", "reason": "chặn gọi visual_triage_shelf khi kệ chưa bật đèn"}
         return dict(parsed)
 
     # Lời gọi 2 (duy nhất) — sửa JSON. Không gửi lại ảnh để đỡ chi phí.
     parsed = _chat(user_text + _JSON_REMINDER, image=False)
     if _valid_action(parsed):
+        if parsed.get("type") == "visual_triage_shelf" and not can_use_vision:
+            return {"type": "wait", "reason": "chặn gọi visual_triage_shelf khi kệ chưa bật đèn"}
         return dict(parsed)
 
     # Vẫn không hợp lệ → để runtime fallback gọi 1 lượt model chuẩn.
