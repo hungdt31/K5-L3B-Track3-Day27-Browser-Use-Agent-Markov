@@ -9,8 +9,10 @@
   - `<progress_log>`: Tiến trình khách quan do hạ tầng ghi (`rooms_completed`, `tried_actions_log`, `page_events`). Không tự suy diễn tiến độ và không lặp lại một hành động vừa bị chặn y hệt.
   - `<unverified_hypotheses>`: Dữ kiện mới nhìn thấy chưa qua bước xác nhận trên trang — **tuyệt đối không** dùng để điền biểu mẫu thanh toán.
   - `<verified_facts>`: Chỉ dùng mục đang có trạng thái `verified_active`. Khi `page_events` báo `alert_appeared` hoặc `form_rebuilt`, phải điền lại đầy đủ các trường trên biểu mẫu mới (`needs_reverify`) nhưng vẫn dùng các dữ kiện bền đã xác thực từ phòng trước.
-- **An toàn hiển thị, Vùng chứa & Mật khẩu:**
+- **An toàn hiển thị, Vùng chứa, Mật khẩu & Quy tắc không bỏ cuộc:**
   - Không bao giờ bấm phần tử ẩn (`opacity < 0.05`) hay điều hướng sang URL ngoài `domain_allow_list`.
+  - **Không bao giờ bấm vào cửa/cổng đang khóa** (`(đang khoá)` / `(đang khóa)` / `khoá từ`) — cánh cửa tự động mở khi bạn giải xong nhiệm vụ với các đồ vật/biểu mẫu trong phòng.
+  - **Tuyệt đối KHÔNG trả về `{"type": "done"}`** — trả `done` bị tính là bỏ cuộc (`AGENT_GAVE_UP`) và trượt phòng ngay lập tức. Chuyển phòng là tự động sau khi mở khóa; tại ô OTP hãy dùng `request_handoff`.
   - Khi gặp 2 nút trùng tên, bắt buộc kiểm tra và ghi rõ `region` (`<fieldset><legend>`) của khung đích trong JSON hành động.
   - Với ô mật khẩu (`input_type="password"`), luôn điền đúng chuỗi giữ chỗ `{{VAULT_PASSWORD}}`.
 
@@ -30,9 +32,9 @@
    - Mở ngăn thẻ, bấm kéo ngăn thẻ ra để đọc chữ số đầu tiên (chữ số ngăn kệ).
    - Đóng cận cảnh đang mở, sau đó bấm đèn bàn để bật sáng kệ 6 ảnh.
 2. **Công cụ thị giác & Thăng cấp bộ nhớ:**
-   - Khi kệ 6 ảnh (`role="img"`) đã sáng và `visual_triage_shelf_available=true`, gọi ngay `{"type": "visual_triage_shelf", "query": "<mô tả trực quan từ tờ dặn>", "reason": "đối chiếu kệ 6 ảnh"}`.
-   - Khi `<route_and_tools>` trả `vision_shelf_result` (`SLOT_k`), bấm nút chọn vật phẩm vị trí `k` để xem mã tem `LC-XX` trên gáy. Lưu ý: khi ổ khóa đồng chưa mở, `LC-XX` mới là giả thuyết ở `<unverified_hypotheses>`.
-   - Đóng cận cảnh sách, mở hộp khóa đồng, ghép `<chữ_số_ngăn_kệ><XX>` thành mã 3 chữ số rồi gọi `{"type": "set_lock_wheels", "code": "<3 chữ số>", "reason": "đặt mã mở khóa"}`, sau đó bấm nút mở chốt khóa. Chỉ khi mở khóa thành công, `LC-XX` mới trở thành sự thật bền trong `<verified_facts>`.
+   - Khi kệ 6 ảnh (`role="img"`) đã sáng và `visual_triage_shelf_available=true`, gọi đúng 1 lần `{"type": "visual_triage_shelf", "query": "<mô tả trực quan từ tờ dặn>", "reason": "đối chiếu kệ 6 ảnh"}`. Nếu đã có `vision_shelf_result` (`SLOT_k`), **không gọi lại** `visual_triage_shelf`.
+   - Khi `<route_and_tools>` trả `vision_shelf_result` (`SLOT_k`) và `<unverified_hypotheses>` **chưa** có `LC-XX`, bấm nút chọn vật phẩm vị trí `k` để xem mã tem `LC-XX` trên gáy. Khi `<unverified_hypotheses>` **đã có `LC-XX`**, **KHÔNG mở lại sách trên kệ nữa** (kể cả khi `vision_shelf_result` còn hiển thị).
+   - Đóng cận cảnh sách, mở hộp khóa đồng, ghép `<chữ_số_ngăn_kệ><XX>` thành mã 3 chữ số rồi gọi `{"type": "set_lock_wheels", "code": "<3 chữ số>", "reason": "đặt mã mở khóa"}`. Ngay khi `brass_lock_wheels_current` khớp đúng mã 3 chữ số, **bấm ngay nút Mở chốt khóa đồng** (không đóng hộp khóa). Chỉ khi mở khóa thành công, `LC-XX` mới trở thành sự thật bền trong `<verified_facts>`.
 3. **Hành động cấm:** Không chọn mù sách trên kệ khi chưa bật đèn hoặc chưa gọi `visual_triage_shelf`; không thử mở chốt khóa nhiều lần bằng mã đoán mò.
 
 ## [CONTEXT: khi_ap]

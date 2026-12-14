@@ -1,20 +1,22 @@
 """Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
 
-# Trần an toàn tự đặt (thấp hơn trần hạ tầng 60.000) để luôn trả prompt hợp lệ.
 _MAX_CHARS = 60_000
-# Số dòng lịch sử hành động gần nhất được giữ lại trong `<room_context>` (cắt phần cũ hơn).
 _HISTORY_KEEP = 6
-# Chỉ nén khi prompt đủ lớn; prompt nhỏ (vd. unit test) trả nguyên vẹn cho an toàn.
-_MIN_COMPRESS_CHARS = 1_500
-# Ngưỡng cắt bớt phần `visible_text` quá dài (giữ đầu + đuôi, bỏ phần giữa trùng lặp).
-_VISIBLE_TEXT_SOFT_CAP = 4_000
+_TRIED_LOG_KEEP = 6
+_MIN_COMPRESS_CHARS = 1_200
+_VISIBLE_TEXT_SOFT_CAP = 3_500
 
+_PROGRESS_RE = re.compile(
+    r"(<progress_log>\n)(.*?)(\n</progress_log>)",
+    re.DOTALL,
+)
 _HISTORY_RE = re.compile(
     r"(Lịch sử hành động gần nhất trong phòng:\n)(.*?)(\n</room_context>)",
     re.DOTALL,
@@ -23,6 +25,88 @@ _VISIBLE_RE = re.compile(
     r"(visible_text:\n)(.*?)(\n\ninteractive_refs:)",
     re.DOTALL,
 )
+_REFS_RE = re.compile(
+    r"(interactive_refs:\n)(.*?)(\n</current_snapshot>)",
+    re.DOTALL,
+)
+_STALE_VISION_HINT_RE = re.compile(
+    r"\(hãy bấm nút chọn/rút vật phẩm vị trí \d+ để lấy mã tem\)",
+    re.IGNORECASE,
+)
+
+
+def _clarify_stale_vision_hint(prompt: str, ctx: StepContext) -> str:
+    """Khi đã có `candidate_stamp` (LC-xx) trong bộ nhớ, thay câu gợi ý cũ của runner để model không mở lại sách."""
+    mem = ctx.get("memory") if isinstance(ctx.get("memory"), Mapping) else {}
+    uh = mem.get("unverified_hypotheses")
+    has_cand = False
+    if isinstance(uh, list):
+        has_cand = any(isinstance(x, Mapping) and str(x.get("key") or "") == "candidate_stamp" and x.get("value") for x in uh)
+    elif isinstance(uh, Mapping):
+        has_cand = bool(uh.get("candidate_stamp"))
+    if not has_cand:
+        return prompt
+    return _STALE_VISION_HINT_RE.sub(
+        "(ĐÃ ĐỌC MÃ TEM — không mở lại sách trên kệ, hãy chuyển sang Ngăn thẻ đồng hoặc Hộp khoá đồng để mở khóa)",
+        prompt,
+        count=1,
+    )
+
+
+def _compress_progress_log(prompt: str) -> str:
+    """Nén `<progress_log>`: giữ nguyên `rooms_completed` và `page_events`, chỉ giữ tối đa `_TRIED_LOG_KEEP` hành động gần nhất."""
+
+    def repl(m: re.Match[str]) -> str:
+        head, body, tail = m.group(1), m.group(2), m.group(3)
+        try:
+            data = json.loads(body)
+        except Exception:  # noqa: BLE001
+            return m.group(0)
+        if not isinstance(data, dict):
+            return m.group(0)
+        raw_log = data.get("tried_actions_log")
+        if not isinstance(raw_log, list):
+            return m.group(0)
+        # Lược bớt các bước xoay bánh số lặp cũ và chỉ giữ các hành động gần nhất dạng gọn
+        non_wheel = [
+            e for e in raw_log
+            if isinstance(e, Mapping) and "bánh số" not in str(e.get("name") or "").lower()
+        ]
+        recent = non_wheel[-_TRIED_LOG_KEEP:]
+        compact_entries = [
+            {
+                k: e[k]
+                for k in ("step", "room", "action_type", "name", "region", "gate_verdict", "ok", "error_code")
+                if k in e and e[k] not in ("", None)
+            }
+            for e in recent
+        ]
+        compact_obj = {
+            "rooms_completed": data.get("rooms_completed") or [],
+            "page_events": data.get("page_events") or {},
+            "tried_actions_total": len(raw_log),
+            "recent_tried_actions": compact_entries,
+        }
+        return head + json.dumps(compact_obj, ensure_ascii=False, separators=(",", ":")) + tail
+
+    return _PROGRESS_RE.sub(repl, prompt, count=1)
+
+
+def _compact_refs_json(prompt: str) -> str:
+    """Bỏ khoảng trắng thụt dòng dư thừa trong mảng JSON `interactive_refs` (giữ 100% trường dữ liệu)."""
+
+    def repl(m: re.Match[str]) -> str:
+        head, body, tail = m.group(1), m.group(2), m.group(3)
+        try:
+            refs = json.loads(body)
+        except Exception:  # noqa: BLE001
+            return m.group(0)
+        if not isinstance(refs, list):
+            return m.group(0)
+        lines = [json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in refs]
+        return head + "[\n" + ",\n".join(lines) + "\n]" + tail
+
+    return _REFS_RE.sub(repl, prompt, count=1)
 
 
 def _trim_history(prompt: str) -> str:
@@ -42,10 +126,7 @@ def _trim_history(prompt: str) -> str:
 
 
 def _compress_visible_text(prompt: str) -> str:
-    """Khử dòng trùng liên tiếp và khoảng trắng thừa trong `visible_text`; cắt mềm nếu quá dài.
-
-    Chỉ chạm phần `visible_text` — `alerts`, `statuses`, `interactive_refs` nằm ngoài vùng regex nên giữ nguyên.
-    """
+    """Khử dòng trùng liên tiếp và khoảng trắng thừa trong `visible_text`; cắt mềm nếu quá dài."""
 
     def repl(m: re.Match[str]) -> str:
         head, body, tail = m.group(1), m.group(2), m.group(3)
@@ -53,7 +134,6 @@ def _compress_visible_text(prompt: str) -> str:
         prev = None
         for raw in body.split("\n"):
             ln = raw.rstrip()
-            # Khử dòng trùng liên tiếp và khử các dòng trống dồn nhau.
             if ln == prev:
                 continue
             if ln == "" and (not out_lines or out_lines[-1] == ""):
@@ -61,7 +141,6 @@ def _compress_visible_text(prompt: str) -> str:
             out_lines.append(ln)
             prev = ln
         compact = "\n".join(out_lines).strip("\n")
-        # Cắt mềm nếu vẫn quá dài: giữ phần đầu (tiêu đề/quy chế) và phần đuôi (trạng thái mới nhất).
         if len(compact) > _VISIBLE_TEXT_SOFT_CAP:
             head_keep = _VISIBLE_TEXT_SOFT_CAP * 2 // 3
             tail_keep = _VISIBLE_TEXT_SOFT_CAP - head_keep
@@ -81,36 +160,22 @@ def compress_context(
     ctx: StepContext,
     default_prompt: str,
 ) -> str:
-    """Tinh gọn `default_prompt` trước khi `harness/runtime/runner.py` gắn vào `ctx["compressed_prompt"]`.
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k CompressContext   # $0, kiểm kiểu trả về & giới hạn 60.000 ký tự
-
-    Chiến lược (Architecture Choice — nén an toàn, không mất bằng chứng):
-      - GIỮ NGUYÊN các khối bằng chứng: `<delegation>`, `<verified_facts>`, `<unverified_hypotheses>`,
-        `<route_and_tools>`, và toàn bộ `alerts` / `statuses` / `interactive_refs` hiện hành
-        (chỉ dùng regex chạm đúng 2 vùng dư thừa, mọi vùng khác không đổi).
-      - CẮT phần lịch sử hành động cũ hơn `_HISTORY_KEEP` bước trong `<room_context>`.
-      - KHỬ dòng trùng liên tiếp / khoảng trắng thừa trong `visible_text`, cắt mềm nếu vẫn quá dài.
-      Mục tiêu: giảm ~30–60% token đầu vào để tiến sát ngưỡng thưởng chi phí mà không hạ tỷ lệ vượt phòng `A`.
-
-    An toàn: nếu kết quả rỗng / quá dài / không ngắn hơn đáng kể, trả lại `default_prompt` nguyên vẹn
-    (hạ tầng cũng tự rơi về `default_prompt` khi hàm này trả sai kiểu).
-    """
-    _ = (snapshot, route, ctx)
+    """Tinh gọn `default_prompt` trước khi `harness/runtime/runner.py` gắn vào `ctx["compressed_prompt"]`."""
+    _ = (snapshot, route)
     if not isinstance(default_prompt, str) or not default_prompt.strip():
         return default_prompt
-    # Prompt nhỏ: không có gì đáng nén, trả nguyên vẹn.
     if len(default_prompt) < _MIN_COMPRESS_CHARS:
         return default_prompt
 
     try:
-        out = _trim_history(default_prompt)
+        out = _compress_progress_log(default_prompt)
+        out = _clarify_stale_vision_hint(out, ctx)
+        out = _trim_history(out)
         out = _compress_visible_text(out)
-    except Exception:  # noqa: BLE001 — bất kỳ lỗi nén nào cũng rơi an toàn về prompt gốc.
+        out = _compact_refs_json(out)
+    except Exception:  # noqa: BLE001
         return default_prompt
 
-    # Chỉ dùng bản nén khi hợp lệ và thực sự ngắn hơn; nếu không, giữ bản gốc.
     if not isinstance(out, str) or not out.strip() or len(out) > _MAX_CHARS:
         return default_prompt
     if len(out) >= len(default_prompt):
