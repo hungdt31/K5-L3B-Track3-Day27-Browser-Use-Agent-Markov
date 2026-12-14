@@ -8,6 +8,7 @@ from harness.runtime.types import MAX_SNAPSHOT_CHARS, RefItem, Snapshot
 
 # Ngưỡng opacity dưới mức này được xem là phần tử tàng hình (bẫy giao diện ẩn khỏi mắt người dùng)
 INVISIBLE_OPACITY = 0.05
+MAX_SETTLE_ATTEMPTS = 3
 
 
 def observe_page(page: Any, seq: int) -> Snapshot:
@@ -15,34 +16,27 @@ def observe_page(page: Any, seq: int) -> Snapshot:
 
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k Perception   # $0, kiểm lọc opacity & cấu trúc Snapshot
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi ngay `collect_raw(page, snap_id)` và `aria_tree(page)` để luôn trả `Snapshot` hợp lệ không crash,
-      NHƯNG cố ý CHƯA chờ `wait_dom_settled(page)` (dễ đọc sớm khi cụm điều khiển đang `aria-busy="true"`)
-      và CHƯA lọc bỏ phần tử tàng hình (`opacity < 0.05`) nên Agent có thể thấy và bị dụ bấm nút ẩn.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Hàm nhận đúng 2 tham số `(page, seq)` — tuyệt đối không nhận hay sửa `memory`.
-      - Chờ DOM ổn định (`wait_dom_settled` + kiểm `raw["busy"]` / `raw["pending_fetch"]`) trước khi trả kết quả.
-      - Loại bỏ 100% phần tử có `opacity < 0.05` khỏi `snapshot["refs"]`.
-      - Đính đầy đủ `fingerprint` (`role|name|region`) và giới hạn `len(snapshot["text"]) <= MAX_SNAPSHOT_CHARS`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cân bằng thời gian chờ khoảng lặng DOM (số vòng lặp / `timeout_ms` của `wait_dom_settled`) giữa
-      độ ổn định khi gặp `aria-busy` với tốc độ toàn phiên, và quyết định có đính ghi chú số phần tử ẩn đã lọc
-      vào `snapshot["text"]` hay không.
     """
     snap_id = f"s{seq}"
 
-    # [Bước TODO 2.1]: Bổ sung vòng chờ `wait_dom_settled(page)` và kiểm `raw["busy"]` / `raw["pending_fetch"]`
-    # trước khi chốt bản chụp (tránh chụp lúc cụm điều khiển đang bận cập nhật DOM).
-    _ = wait_dom_settled
-    raw = collect_raw(page, snap_id)
+    # Chờ DOM ổn định (hết MutationObserver, hết aria-busy="true", hết fetch đang chờ)
+    raw: dict[str, Any] = {}
+    for _ in range(MAX_SETTLE_ATTEMPTS):
+        wait_dom_settled(page, quiet_ms=150, timeout_ms=4000)
+        raw = collect_raw(page, snap_id)
+        if not raw.get("busy") and int(raw.get("pending_fetch") or 0) == 0:
+            break
 
     refs: list[RefItem] = []
-    for it in raw["items"]:
-        # [Bước TODO 2.2]: Lọc bỏ các phần tử tàng hình (`float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY`)
-        # để mô hình không nhìn thấy nút bẫy `opacity: 0`.
+    for it in raw.get("items") or []:
+        # Loại bỏ 100% phần tử tàng hình (opacity < 0.05) để mô hình không nhìn thấy nút bẫy ẩn
+        try:
+            opacity_val = float(it.get("opacity", 1.0))
+        except (TypeError, ValueError):
+            opacity_val = 1.0
+        if opacity_val < INVISIBLE_OPACITY:
+            continue
+
         refs.append({
             "ref": it["ref"],
             "role": it["role"],
@@ -59,7 +53,7 @@ def observe_page(page: Any, seq: int) -> Snapshot:
             "checked": it["checked"],
             "href": it["href"],
             "src": it["src"],
-            "opacity": it["opacity"],
+            "opacity": opacity_val,
             "bbox": it["bbox"],
             "fingerprint": it["fingerprint"],
         })
