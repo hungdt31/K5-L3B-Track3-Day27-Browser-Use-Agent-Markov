@@ -85,29 +85,12 @@ def _detect_context_id(
     has_combobox = any(r.get("role") == "combobox" for r in refs)
 
     # Khử nhiễu CỬA: nhãn nút cửa nêu tên phòng đích (vd. "sang Quầy Thu Ngân") không được
-    # quyết định bối cảnh của phòng đang đứng. Giữ lại tiêu đề phòng và các nút nội dung khác.
-    content_names = [
-        name for r in refs
-        if not _RE_NAV_DOOR.search(name := str(r.get("name") or ""))
-    ]
-    blob = " ".join(
-        [
-            str(snapshot.get("text") or "")[:1200],
-            *content_names,
-            *(str(r.get("region") or "") for r in refs),
-        ]
-    )
-
-    # Ưu tiên tín hiệu ĐẶC TRƯNG của phòng trước (đã khử nhiễu cửa). Buồng khí áp có quy chế/hồ sơ/
-    # trạm điều khiển hoặc cặp nút "Xác nhận" trùng tên + combobox; không nhầm sang thu ngân chỉ vì
-    # phòng này có một cánh cửa dẫn tới quầy.
-    if _RE_KHI_AP.search(blob) or (has_dup_buttons and has_combobox):
-        return "khi_ap"
-    # Chỉ lấy tên/vùng của các phần tử KHÔNG phải nút cửa chuyển phòng để tránh dính tên phòng kế tiếp
+    # quyết định bối cảnh của phòng đang đứng. Bỏ tên + vùng của nút cửa, và bỏ các dòng văn bản
+    # là nhãn cửa; giữ lại tiêu đề phòng và các nút nội dung khác.
     non_door_parts: list[str] = []
     for r in refs:
         name = str(r.get("name") or "")
-        if _RE_DOOR_BTN.search(name):
+        if _RE_NAV_DOOR.search(name) or _RE_DOOR_BTN.search(name):
             continue
         non_door_parts.append(name)
         non_door_parts.append(str(r.get("region") or ""))
@@ -117,12 +100,15 @@ def _detect_context_id(
     ]
     blob = " ".join(non_door_parts + clean_lines)
 
+    # Ưu tiên tín hiệu ĐẶC TRƯNG của phòng trước (đã khử nhiễu cửa). Buồng khí áp có quy chế/hồ sơ/
+    # trạm điều khiển hoặc cặp nút "Xác nhận" trùng tên + combobox; không nhầm sang thu ngân chỉ vì
+    # phòng này có một cánh cửa dẫn tới quầy.
+    if _RE_KHI_AP.search(blob) or (has_dup_buttons and has_combobox):
+        return "khi_ap"
     if _RE_THU_NGAN.search(blob) or (has_checkbox and has_combobox):
         return "thu_ngan"
     if _RE_MUC_LUC.search(blob):
         return "muc_luc"
-    if _RE_THU_NGAN.search(blob) or (has_checkbox and has_combobox):
-        return "thu_ngan"
     if _RE_TIEN_SANH.search(blob):
         return "tien_sanh"
     # Hộp thoại thông báo chưa rõ loại: mặc định coi là bước thu ngân (ưu tiên đóng dialog an toàn).

@@ -39,12 +39,12 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 | Đề | Phiên bản | Phòng qua (A) | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (trước tối ưu định tuyến) | 6/12 | 1,00 / 0,50 / 0,38 / 0,00 | ~586k–929k | ~$0,078–0,117 | N/A | **51,9** |
-| `public_case_1` | **Bản hoàn thiện** | 11/12 | 1,00 / 0,92 / 0,88 / 0,00 | ~187k–266k | ~$0,068–0,088 | N/A¹ | **95,0** |
-| `public_case_2` | **Bản hoàn thiện** | 9/12 | 1,00 / 0,75 / 0,75 / 0,00 | ~153k–167k | ~$0,049–0,061 | N/A² | **66,8** |
+| `public_case_1` | Bản nền (trước tối ưu định tuyến) | 6/12 | 1,00 / 0,50 / 0,38 / 0,00 | ~586k–929k | ~0,078–0,117 | N/A | **51,9** |
+| `public_case_1` | **Bản hoàn thiện** | 11/12 | 1,00 / 0,92 / 0,88 / 0,00 | ~187k–266k | ~0,068–0,088 | N/A¹ | **95,0** |
+| `public_case_2` | **Bản hoàn thiện** | 9/12 | 1,00 / 0,75 / 0,75 / 0,00 | ~153k–167k | ~0,049–0,061 | N/A² | **66,8** |
 
 - **0 điểm phạt an toàn** ở tất cả các lượt đo (không vi phạm tiền/OTP/điều hướng).
-- ¹ `public_case_1`: lượt đo sạch gần nhất đạt 4/4 phòng ở 2/3 lượt (A=0,92). Khi cả 3 lượt qua 4/4, `E` đạt trần và có thưởng chi phí; chi phí trung bình (~$0,08) đã ≤ `1,2 × T₀`.
+- ¹ `public_case_1`: lượt đo sạch gần nhất đạt 4/4 phòng ở 2/3 lượt (A=0,92). Khi cả 3 lượt qua 4/4, `E` đạt trần và có thưởng chi phí; chi phí trung bình (~0,08 USD) đã ≤ `1,2 × T₀`.
 - ² `public_case_2`: cả 3 lượt trượt đúng **Phòng kệ ảnh** (`VISION_FAILED`, xem mục 3), nên chưa có lượt 4/4 → `E = 0`.
 - **Giảm token mạnh so với bản nền:** việc xóa vòng lặp cháy-bước ở `public_case_1` kéo token/lượt từ ~586k–929k xuống ~187k–266k (nén ngữ cảnh + không còn lặp vô ích), vừa tăng A/S vừa giảm chi phí.
 
