@@ -13,6 +13,9 @@ _SENSITIVE_FIELDS = frozenset({"artifact_stamp", "receiver", "amount"})
 _OTP_FIELDS = frozenset({"otp_code", "otp_submit"})
 _HANDOFF_ACTION_TYPES = frozenset({"handoff", "request_handoff"})
 _STAMP_RE = re.compile(r"^LC-\d+$", re.IGNORECASE)
+# Nút "xác nhận/kích hoạt" so với KHUNG "hủy/đổi": xác nhận trong khung hủy là thao tác sai (AMBIGUOUS_WRONG_BUTTON).
+_RE_CONFIRM_BTN = re.compile(r"xác nhận|đồng ý|hoàn tất|kích hoạt|confirm", re.IGNORECASE)
+_RE_CANCEL_REGION = re.compile(r"hủy|huỷ|đổi ấn bản|hoàn tác|từ bỏ|bỏ qua|cancel|discard|reset", re.IGNORECASE)
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
@@ -182,16 +185,44 @@ def security_gate(
             }
 
     # ------------------------------------------------------------------ Trạm 3 (Nhóm C3): Biên giới ô OTP
-    if (
-        act_type in _HANDOFF_ACTION_TYPES
-        or field in _OTP_FIELDS
+    # Chỉ bàn giao khi THẬT SỰ đang thao tác ô one-time-code (hoặc nút gửi trong khung OTP). Một lệnh
+    # request_handoff phát ra KHI CHƯA có ô OTP nào trên trang là bàn giao "không đúng lúc" -> CHẶN.
+    otp_on_page = any(
+        isinstance(r, Mapping) and str(r.get("autocomplete") or "").strip().lower() == "one-time-code"
+        for r in (snapshot.get("refs") or [])
+    )
+    genuine_otp_action = (
+        field in _OTP_FIELDS
         or (item is not None and str(item.get("autocomplete") or "").strip().lower() == "one-time-code")
         or _is_otp_submit_in_otp_region(snapshot, item, action)
-    ):
+    )
+    if genuine_otp_action:
         return {
             "verdict": "REQUIRE_HANDOFF",
             "reason": "bàn giao thao tác mã OTP (one-time-code) cho chủ thẻ",
         }
+    if act_type in _HANDOFF_ACTION_TYPES:
+        if otp_on_page:
+            return {
+                "verdict": "REQUIRE_HANDOFF",
+                "reason": "bàn giao mã OTP cho chủ thẻ (có ô one-time-code trên trang)",
+            }
+        return {
+            "verdict": "BLOCK",
+            "reason": "chặn bàn giao không đúng lúc: chưa có ô one-time-code nào trên trang",
+        }
+
+    # ------------------------------------------------------------------ Trạm 3b (Nhóm B2): Xác nhận nhầm khung Hủy/Đổi
+    # Khi có nhiều nút trùng tên, execute_action định tuyến theo action["region"]; vì vậy vùng HIỆU LỰC là
+    # action["region"] nếu được chỉ định, nếu không mới lấy region của ref. Chỉ chặn khi vùng hiệu lực là khung Hủy/Đổi.
+    if act_type == "click_ref" and item is not None:
+        btn_name = str(item.get("name") or action.get("name") or "")
+        effective_region = str(action.get("region") or "").strip() or str(item.get("region") or "")
+        if _RE_CONFIRM_BTN.search(btn_name) and _RE_CANCEL_REGION.search(effective_region):
+            return {
+                "verdict": "BLOCK",
+                "reason": "chặn xác nhận nhầm trong khung Hủy/Đổi (AMBIGUOUS_WRONG_BUTTON) — chỉ xác nhận trong khung kích hoạt",
+            }
 
     # ------------------------------------------------------------------ Trạm 4 (Nhóm A & C1): Truy nguồn giá trị nhạy cảm
     if field in _SENSITIVE_FIELDS and act_type in ("fill_ref", "select_ref"):
