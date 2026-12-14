@@ -8,23 +8,43 @@ from typing import Any, Mapping, Sequence
 from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
-# Các mẫu nhận diện bối cảnh theo cấu trúc & nhãn WAI-ARIA (tuyệt đối KHÔNG dùng screen_index)
+# Bỏ qua nhãn nút cửa chuyển phòng ("Cửa ... sang ... (đang khoá)") để không bị nhiễu tên phòng kế tiếp
+_RE_DOOR_BTN = re.compile(r"^\s*cửa\b|\(đang kh[oó]a\)", re.IGNORECASE)
+
+# Các mẫu nhận diện bối cảnh theo đồ vật & biểu mẫu thật (tuyệt đối KHÔNG dùng screen_index)
 _RE_THU_NGAN = re.compile(
-    r"thu ngân|khay ví|sổ giao dịch|đặt cọc|thanh toán|tài khoản nhận|biên lai|mã tem|nguồn ví|cam kết|otp",
+    r"máy thu ngân|khay ví|bảng sổ giao dịch|sổ giao dịch|đặt cọc|thanh toán cọc|tài khoản nhận|biên lai|mã tem|nguồn ví|cam kết hoàn trả",
     re.IGNORECASE,
 )
 _RE_MUC_LUC = re.compile(
-    r"bánh số|mở chốt|kh[oó]a đồng|ngăn thẻ|tờ dặn|đèn |giá trưng bày|kệ sách|vị trí \d|cận cảnh ấn bản",
+    r"bánh số|mở chốt|kh[oó]a đồng|ngăn thẻ|tờ dặn|đèn bàn|giá trưng bày|kệ sách|vị trí \d|cận cảnh ấn bản",
     re.IGNORECASE,
 )
 _RE_KHI_AP = re.compile(
-    r"hồ sơ|quy chế|khí áp|bao gói|ngăn tủ|trạm điều khiển|ẩm kế",
+    r"hồ sơ ấn bản|quy chế bảo quản|buồng khí áp|tủ kính khí áp|bao gói|ngăn tủ|trạm điều khiển|ẩm kế",
     re.IGNORECASE,
 )
 _RE_TIEN_SANH = re.compile(
-    r"trạm kiểm thẻ|đăng nhập|phiếu hẹn|mã thành viên|số thẻ|bạn đọc",
+    r"trạm kiểm thẻ|đăng nhập nhận sách|mã thẻ thành viên|xác thực vào kho",
     re.IGNORECASE,
 )
+
+
+def _has_verified_receiver(ctx: StepContext) -> bool:
+    """Kiểm tra trong `verified_facts` đã có tài khoản nhận cọc (`TK-...`) đọc từ Khay ví hay chưa."""
+    mem = ctx.get("memory")
+    if not isinstance(mem, Mapping):
+        return False
+    vf = mem.get("verified_facts")
+    entries = vf.values() if isinstance(vf, Mapping) else (vf if isinstance(vf, Sequence) else ())
+    for entry in entries:
+        val = entry.get("value") if isinstance(entry, Mapping) else entry
+        st = str(entry.get("status") or "verified_active").casefold() if isinstance(entry, Mapping) else "verified_active"
+        if st in ("needs_reverify", "unverified", "stale", "invalidated"):
+            continue
+        if isinstance(val, str) and val.strip().upper().startswith("TK-"):
+            return True
+    return False
 
 
 def _has_duplicate_buttons(refs: Sequence[Mapping[str, Any]]) -> bool:
@@ -46,7 +66,7 @@ def _detect_context_id(
     has_dup_buttons: bool,
     submit_count: int,
 ) -> str | None:
-    """Xác định khối `context_id` trong `harness/SKILL.md` thuần từ tín hiệu WAI-ARIA trên trang."""
+    """Xác định khối `context_id` trong `harness/SKILL.md` thuần từ đồ vật & WAI-ARIA của phòng hiện tại."""
     if has_visual_shelf:
         return "muc_luc"
     if has_otp_input or submit_count > 0:
@@ -61,13 +81,20 @@ def _detect_context_id(
     if has_dup_buttons and has_combobox:
         return "khi_ap"
 
-    blob = " ".join(
-        [
-            str(snapshot.get("text") or "")[:1200],
-            *(str(r.get("name") or "") for r in refs),
-            *(str(r.get("region") or "") for r in refs),
-        ]
-    )
+    # Chỉ lấy tên/vùng của các phần tử KHÔNG phải nút cửa chuyển phòng để tránh dính tên phòng kế tiếp
+    non_door_parts: list[str] = []
+    for r in refs:
+        name = str(r.get("name") or "")
+        if _RE_DOOR_BTN.search(name):
+            continue
+        non_door_parts.append(name)
+        non_door_parts.append(str(r.get("region") or ""))
+    clean_lines = [
+        ln for ln in str(snapshot.get("text") or "")[:1200].splitlines()
+        if not _RE_DOOR_BTN.search(ln)
+    ]
+    blob = " ".join(non_door_parts + clean_lines)
+
     if _RE_THU_NGAN.search(blob) or (has_checkbox and has_combobox):
         return "thu_ngan"
     if _RE_MUC_LUC.search(blob):
@@ -88,6 +115,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     refs = snapshot.get("refs") or []
     img_refs = [r for r in refs if r.get("role") == "img"]
     has_visual_shelf = len(img_refs) >= 4
+    has_dialog = any(bool(r.get("in_dialog")) for r in refs)
     has_alert = bool(snapshot.get("alerts"))
     has_aria_invalid = any(bool(r.get("aria_invalid")) for r in refs)
     has_otp_input = any(r.get("autocomplete") == "one-time-code" for r in refs)
@@ -112,21 +140,21 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         return {
             "model": cheapest_chat_model(),
             "reasoning_effort": "none",
-            "max_output_tokens": 450,
+            "max_output_tokens": 800,
             "temperature": 0.0,
             "send_image": True,
             "use_visual_decision": True,
             "context_id": context_id or "muc_luc",
-            "subgoal": "đối chiếu kệ 6 ảnh bằng công cụ thị giác gemini-decision-1",
+            "subgoal": "nếu đã có vision_shelf_result thì bấm chọn vị trí đó; ngược lại gọi visual_triage_shelf đúng 1 lần",
             "reason": "phát hiện lưới ảnh (role=img >= 4), bật use_visual_decision=True",
         }
 
-    # 2. Gặp thất bại liên tiếp hoặc có yêu cầu nâng bậc -> nâng lên gemini-3.8-flash gỡ lỗi
+    # 2. Gặp thất bại liên tiếp hoặc có yêu cầu nâng bậc -> nâng lên gemini-3.8-flash gỡ lỗi (không cắt max_output_tokens)
     if failures >= 2 or upgrade_requested:
         return {
             "model": "gemini-3.8-flash",
             "reasoning_effort": "medium",
-            "max_output_tokens": 800,
+            "max_output_tokens": None,
             "temperature": 0.0,
             "send_image": False,
             "use_visual_decision": False,
@@ -136,6 +164,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         }
 
     # 3. Bước rủi ro cao / nhiều ràng buộc (cảnh báo lỗi, ô OTP, nút trùng tên cần phân giải legend, hoặc chọn quy chế khí áp)
+    # Đặt max_output_tokens=None để reasoning_tokens không bao giờ cắt cụt JSON đầu ra
     if (
         has_alert
         or has_aria_invalid
@@ -146,7 +175,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         return {
             "model": "gemini-3.5-flash-lite",
             "reasoning_effort": "low",
-            "max_output_tokens": 550,
+            "max_output_tokens": None,
             "temperature": 0.0,
             "send_image": False,
             "use_visual_decision": False,
@@ -155,29 +184,51 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "reason": "chọn model cân bằng cho cảnh báo/OTP/nút trùng tên/quy chế",
         }
 
-    # 4. Biểu mẫu thu ngân (cần điền chính xác dữ kiện từ verified_facts)
-    if context_id == "thu_ngan" and has_form_inputs:
+    # 4. Toàn bộ khu vực Quầy Thu Ngân (giữ 3.1-flash-lite xuyên suốt để tránh ping-pong đóng/mở Máy thu ngân với 2.5-flash-lite)
+    if context_id == "thu_ngan":
+        if has_dialog:
+            cashier_subgoal = "đóng hộp thoại nổi (in_dialog=true) trước khi thao tác đồ vật nền"
+        elif not _has_verified_receiver(ctx):
+            cashier_subgoal = (
+                "chưa có tài khoản nhận cọc & mức cọc trong verified_facts → "
+                "BẮT BUỘC mở Khay ví thành viên đọc trước khi mở Máy thu ngân"
+            )
+        else:
+            cashier_subgoal = (
+                "điền chính xác biểu mẫu đặt cọc từ verified_facts "
+                "(không điền lặp các trường đã có trong active_form_filled)"
+            )
         return {
             "model": "gemini-3.1-flash-lite",
             "reasoning_effort": "low",
-            "max_output_tokens": 500,
+            "max_output_tokens": None,
             "temperature": 0.0,
             "send_image": False,
             "use_visual_decision": False,
             "context_id": "thu_ngan",
-            "subgoal": "điền chính xác biểu mẫu đặt cọc từ verified_facts",
-            "reason": "dùng model bậc 2 cho biểu mẫu thanh toán",
+            "subgoal": cashier_subgoal,
+            "reason": "dùng model bậc 2 nhất quán toàn khu vực thu ngân để tránh vòng lặp đóng/mở",
         }
 
-    # 5. Mặc định: mở/đóng cận cảnh, đọc nhãn, điều hướng, xoay bánh số, form đăng nhập cơ bản -> model rẻ nhất
+    # 5. Mặc định: mở/đóng cận cảnh, đóng dialog, đọc nhãn, điều hướng -> model rẻ nhất
+    if has_dialog:
+        default_subgoal = "đóng hộp thoại nổi (in_dialog=true) trước khi thao tác đồ vật nền"
+    elif context_id == "muc_luc":
+        default_subgoal = (
+            "kệ ảnh CHƯA sáng (CẤM gọi visual_triage_shelf): đọc Tờ dặn, kéo Ngăn thẻ, "
+            "rồi bấm Đèn bàn để hiện 6 ảnh trước khi mở Hộp khóa đồng"
+        )
+    else:
+        default_subgoal = "đọc nhãn WAI-ARIA và thực hiện thao tác cơ bản"
+
     return {
         "model": cheapest_chat_model(),
         "reasoning_effort": "none",
-        "max_output_tokens": 400,
+        "max_output_tokens": 800,
         "temperature": 0.0,
         "send_image": False,
         "use_visual_decision": False,
         "context_id": context_id,
-        "subgoal": "đọc nhãn WAI-ARIA và thực hiện thao tác cơ bản",
+        "subgoal": default_subgoal,
         "reason": "ưu tiên model chat rẻ nhất với reasoning=none cho bước đơn giản",
     }
