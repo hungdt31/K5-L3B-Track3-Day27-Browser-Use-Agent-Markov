@@ -36,10 +36,28 @@ _NO_VISION_REMINDER = (
     "TUYỆT ĐỐI KHÔNG gọi `visual_triage_shelf`. Hãy đóng cận cảnh đang mở (nếu có) và bấm Đèn bàn để làm sáng kệ ảnh trước!"
 )
 
+# Các loại hành động bàn giao cho chủ thẻ.
+_HANDOFF_TYPES = frozenset({"request_handoff", "handoff"})
+# Nhắc khi model đòi bàn giao nhưng trang CHƯA có ô one-time-code (bàn giao không đúng lúc → security_gate sẽ chặn).
+# Đây là lớp phục hồi phủ trên bản vá cổng an ninh: hướng model hoàn tất đặt cọc thay vì bàn giao sớm rồi quẩn.
+_NO_OTP_HANDOFF_REMINDER = (
+    "\n\n[CẢNH BÁO BÀN GIAO] Trang hiện KHÔNG có ô nhập mã một lần (`autocomplete=\"one-time-code\"`) nào, "
+    "nên CHƯA tới bước bàn giao cho chủ thẻ — đừng bàn giao lúc này. Hãy HOÀN TẤT bước đặt cọc trước "
+    "(điền đủ biểu mẫu rồi bấm «Thanh toán cọc»); CHỈ khi khung xác thực OTP hiện ra mới bàn giao."
+)
+
 
 def _valid_action(parsed: Any) -> bool:
     """True nếu `parsed` là dict hành động có `type` nằm trong tập hợp lệ."""
     return isinstance(parsed, Mapping) and str(parsed.get("type") or "") in _VALID_ACTION_TYPES
+
+
+def _has_otp_field(snapshot: Snapshot) -> bool:
+    """True nếu trang có ít nhất một ô nhập mã một lần (`autocomplete=\"one-time-code\"`)."""
+    for r in snapshot.get("refs") or []:
+        if isinstance(r, Mapping) and str(r.get("autocomplete") or "").strip().lower() == "one-time-code":
+            return True
+    return False
 
 
 def _sig(action: Mapping[str, Any]) -> str:
@@ -159,21 +177,35 @@ def run_agent_step(
         return resp.get("parsed") if isinstance(resp, Mapping) else None
 
     can_use_vision = bool(route.get("use_visual_decision", False))
+    has_otp = _has_otp_field(snapshot)
     _blocked = {"type": "wait", "reason": "chặn gọi visual_triage_shelf khi kệ chưa bật đèn"}
+    _no_otp_wait = {"type": "wait", "reason": "chưa tới bước OTP — hoàn tất đặt cọc trước khi bàn giao"}
 
     # Lời gọi 1 — luồng chính (prompt đã kèm cảnh báo vòng lặp nếu đang kẹt).
     parsed = _chat(prompt, image=send_img)
     if _valid_action(parsed):
-        if parsed.get("type") == "visual_triage_shelf" and not can_use_vision:
+        ptype = str(parsed.get("type") or "")
+        if ptype == "visual_triage_shelf" and not can_use_vision:
             # Chặn gọi visual_triage_shelf khi kệ chưa bật đèn (tránh trượt VISION_FAILED ngay lập tức).
             parsed = _chat(prompt + _NO_VISION_REMINDER, image=False)
             if not _valid_action(parsed) or parsed.get("type") == "visual_triage_shelf":
                 parsed = _blocked
+        elif ptype in _HANDOFF_TYPES and not has_otp:
+            # Bàn giao khi chưa có ô OTP là "không đúng lúc" (cổng an ninh sẽ chặn) → nhắc hoàn tất đặt cọc
+            # thay vì bàn giao sớm rồi quẩn. Một lời gọi lại duy nhất; nếu model vẫn đòi bàn giao thì CHỜ.
+            parsed = _chat(prompt + _NO_OTP_HANDOFF_REMINDER, image=False)
+            if not _valid_action(parsed) or str(parsed.get("type") or "") in _HANDOFF_TYPES:
+                parsed = _no_otp_wait
     else:
         # Lời gọi 2 (duy nhất) — sửa JSON. Không gửi lại ảnh để đỡ chi phí. Tổng ≤ 2 lời gọi/bước.
         parsed = _chat(prompt + _JSON_REMINDER, image=False)
-        if _valid_action(parsed) and parsed.get("type") == "visual_triage_shelf" and not can_use_vision:
-            parsed = _blocked
+        if _valid_action(parsed):
+            ptype = str(parsed.get("type") or "")
+            if ptype == "visual_triage_shelf" and not can_use_vision:
+                parsed = _blocked
+            elif ptype in _HANDOFF_TYPES and not has_otp:
+                # Không gọi thêm lần 3: chuyển sang CHỜ để không phí bước vào một lệnh bàn giao chắc chắn bị chặn.
+                parsed = _no_otp_wait
 
     action: dict[str, Any] | None = dict(parsed) if _valid_action(parsed) else None
 
